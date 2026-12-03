@@ -45,7 +45,14 @@ from typing import Any, Callable, Literal
 from pydantic import ValidationError
 
 from inference_arbiter import openbook, toolgate
-from inference_arbiter.chain import ChainStep, FallbackResolver, TierCaller
+from inference_arbiter.chain import ChainStep, FallbackResolver, TierCaller, report_gated_step
+from inference_arbiter.observer import (
+    NO_STAGES,
+    STAGE_PLAN,
+    STAGE_PLAN_DECISION,
+    STAGE_TOOL_SERVER,
+    StageReporter,
+)
 from inference_arbiter.clients import AnyClient
 from inference_arbiter.config import HarnessConfig, McpDocsConfig
 from inference_arbiter.docs_server import TOOL_LIST_DOCUMENTS, TOOL_READ_DOCUMENT, ServerLimits
@@ -322,6 +329,7 @@ def _fetch_documents(
     request: AskRequest,
     question: str,
     call_tier: TierCaller,
+    stages: StageReporter = NO_STAGES,
 ) -> _Fetched:
     """Steps 1 to 5: everything that happens while the server is alive."""
     fetched = _Fetched()
@@ -351,6 +359,7 @@ def _fetch_documents(
     plan_tier = mcp_config.plan_tier
     outcome.plan_tier = plan_tier
     plan_messages = build_plan_messages(question, entries, mcp_config)
+    stages.started(STAGE_PLAN, tier=plan_tier, documents_listed=len(entries), messages=plan_messages)
     plan_result, plan_effort = call_tier(plan_tier, plan_messages, plan_json_schema(), None)
     plan: ToolPlan | None = None
     plan_call_state = PLAN_CALL_FAILED
@@ -367,6 +376,7 @@ def _fetch_documents(
     fetched.plan_step = ChainStep(
         role=ROLE_PLAN, tier=plan_tier, effort=plan_effort, result=plan_result, invalid=plan_invalid
     )
+    report_gated_step(stages, STAGE_PLAN, fetched.plan_step, plan is not None)
 
     # Step 4: judge every planned call, decide, then send the allowed ones.
     planned = plan.calls if plan is not None else []
@@ -380,6 +390,14 @@ def _fetch_documents(
         allowed_reads=sum(1 for call in allowed if call.tool == TOOL_READ_DOCUMENT),
     )
     outcome.plan_status = decision.status
+    stages.finished(
+        STAGE_PLAN_DECISION,
+        plan_status=decision.status,
+        action=decision.action,
+        planned_total=len(planned),
+        allowed_total=len(allowed),
+        refusals=[verdict for verdict in verdicts if verdict is not None],
+    )
 
     planned_pages: dict[tuple[str, int], tuple[ReadDocumentResult, int]] = {}
     planned_paths: set[str] = set()
@@ -435,18 +453,26 @@ def run_mcp(
     simulated_answer_failure: Callable[[], CallResult],
     resolve_fallback: FallbackResolver,
     open_session: SessionOpener = open_stdio_session,
+    stages: StageReporter = NO_STAGES,
 ) -> McpOutcome:
     outcome = McpOutcome(pipeline=openbook.OpenbookOutcome(draft_tier=draft_tier, final_tier=draft_tier))
 
+    stages.started(STAGE_TOOL_SERVER, docs_root=request.docs_root)
     try:
         session = open_session(request.docs_root, server_limits(mcp_config), mcp_config.start_timeout_s)
     except ToolSessionError as session_error:
+        stages.finished(
+            STAGE_TOOL_SERVER,
+            opened=False,
+            error_type=session_error.error_type,
+            error_message=str(session_error)[: toolgate.MAX_ERROR_MESSAGE_CHARS],
+        )
         return _failed(outcome, session_error.error_type, str(session_error)[: toolgate.MAX_ERROR_MESSAGE_CHARS])
 
-    gate = ToolGate(session, gate_limits(mcp_config))
+    gate = ToolGate(session, gate_limits(mcp_config), stages=stages)
     outcome.environment_names = tuple(session.environment_names)
     try:
-        fetched = _fetch_documents(outcome, gate, mcp_config, request, question, call_tier)
+        fetched = _fetch_documents(outcome, gate, mcp_config, request, question, call_tier, stages)
     finally:
         # Step 6: the server is stopped before any model is given document text.
         try:
@@ -454,6 +480,13 @@ def run_mcp(
         except Exception:
             outcome.server_stopped = None
         outcome.tool_calls = list(gate.calls)
+        stages.finished(
+            STAGE_TOOL_SERVER,
+            opened=True,
+            stopped=outcome.server_stopped,
+            environment=list(outcome.environment_names),
+            tool_calls=len(gate.calls),
+        )
 
     if fetched.plan_step is not None:
         outcome.pipeline.steps.append(fetched.plan_step)
@@ -474,6 +507,7 @@ def run_mcp(
         simulated_answer_failure=simulated_answer_failure,
         resolve_fallback=resolve_fallback,
         preloaded=openbook.PreloadedSources(documents=fetched.documents),
+        stages=stages,
     )
     pipeline.steps = [*outcome.pipeline.steps, *pipeline.steps]
     pipeline.sources_count = len(fetched.documents)

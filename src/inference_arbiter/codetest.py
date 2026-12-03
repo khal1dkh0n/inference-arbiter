@@ -43,7 +43,19 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ValidationError
 
 from inference_arbiter import codetest_driver, sandbox
-from inference_arbiter.chain import ChainStep, TierCaller
+from inference_arbiter.chain import ChainStep, TierCaller, report_gated_step
+from inference_arbiter.observer import (
+    NO_STAGES,
+    STAGE_DRAFT,
+    STAGE_INTERFACE,
+    STAGE_REPAIR,
+    STAGE_SANDBOX,
+    STAGE_SCHEMA_GATE,
+    STAGE_TEST_DECISION,
+    STAGE_TESTS,
+    StageReporter,
+    sandbox_detail,
+)
 from inference_arbiter.schemas import (
     STATUS_ERROR,
     STATUS_OK,
@@ -539,6 +551,14 @@ def format_answer(note: str, solution: str) -> str:
     return f"{note}\n\n```python\n{solution.rstrip()}\n```"
 
 
+_STAGE_OF_ROLE = {
+    ROLE_INTERFACE: STAGE_INTERFACE,
+    ROLE_DRAFT: STAGE_DRAFT,
+    ROLE_TESTS: STAGE_TESTS,
+    ROLE_REPAIR: STAGE_REPAIR,
+}
+
+
 def run_codetest(
     question: str,
     conversation: list[dict[str, str]],
@@ -554,6 +574,7 @@ def run_codetest(
     run_in_sandbox: Callable[[str], sandbox.SandboxResult],
     simulated_answer_failure: Callable[[], CallResult] | None = None,
     parallel: bool = False,
+    stages: StageReporter = NO_STAGES,
 ) -> CodeTestOutcome:
     """`tests_writer` names who wrote the tests (tier and model) for the answer text. With
     `parallel` the solution and the tests are written at the same time: neither call has
@@ -570,15 +591,19 @@ def run_codetest(
         simulated: Callable[[], CallResult] | None = None,
     ) -> tuple[Any, ChainStep, str | None, str | None]:
         """One model call through its schema gate. Returns (parsed or None, step, error type, message)."""
+        stage = _STAGE_OF_ROLE[role]
+        stages.started(stage, tier=tier_name, messages=messages)
         if simulated is not None:
             call_result, effort = simulated(), effort_override
         else:
             call_result, effort = call_tier(tier_name, messages, _schema_of(model), effort_override)
         if not call_result.ok:
             step = ChainStep(role, tier_name, effort, call_result)
+            report_gated_step(stages, stage, step, False)
             return None, step, call_result.error_type, call_result.error_message
         parsed, rejection = _parse(model, call_result)
         step = ChainStep(role, tier_name, effort, call_result, invalid=parsed is None)
+        report_gated_step(stages, stage, step, parsed is not None)
         if parsed is None:
             return None, step, invalid_error, rejection
         return parsed, step, None, None
@@ -597,6 +622,15 @@ def run_codetest(
     interface, error_type, error_message = check_interface(question, interface_draft)
     if interface is None:
         step.invalid = True
+        stages.finished(
+            STAGE_SCHEMA_GATE,
+            after=STAGE_INTERFACE,
+            tier=interface_tier,
+            attempt=1,
+            valid=False,
+            rejection=error_message,
+            check="interface",
+        )
         return fail(error_type, error_message)
     outcome.function_name, outcome.signature = interface.function_name, interface.signature
 
@@ -644,10 +678,20 @@ def run_codetest(
 
     def run_attempt(label: Literal["first", "repair"], solution: str) -> CodeTestAttempt:
         program = build_bundle(solution, tests_draft.tests, interface.function_name)
+        stages.started(STAGE_SANDBOX, attempt=label, program=program)
         result = run_in_sandbox(program)
         run_class, reason, summary = classify_test_run(result)
         attempt = CodeTestAttempt(label, program, solution, result, run_class, reason, summary)
         outcome.attempts.append(attempt)
+        stages.finished(
+            STAGE_SANDBOX,
+            attempt=label,
+            outcome=run_class,
+            failure_reason=reason,
+            tests_run=summary.ran if summary is not None else None,
+            tests_failed=summary.failed if summary is not None else None,
+            run=sandbox_detail(result),
+        )
         return attempt
 
     first_attempt = run_attempt("first", solution_draft.solution)
@@ -670,6 +714,13 @@ def run_codetest(
         decision = decide(first_attempt.outcome, repair_state, repairs_allowed=False)
 
     outcome.execution_status = decision.status
+    stages.finished(
+        STAGE_TEST_DECISION,
+        execution_status=decision.status,
+        use=decision.use,
+        first_outcome=first_attempt.outcome,
+        repair_state=repair_state,
+    )
     if decision.status == "failed":
         loaded = "also after one repair" if repair_state != "not_attempted" else "and no repair was allowed"
         outcome.execution_note = (

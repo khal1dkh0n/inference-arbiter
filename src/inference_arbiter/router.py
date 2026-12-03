@@ -33,6 +33,19 @@ from inference_arbiter.config import (
     load_config,
     load_env_file,
 )
+from inference_arbiter.observer import (
+    STAGE_ANSWER,
+    STAGE_AUTO_DECISION,
+    STAGE_COMPUTATION_CHECK,
+    STAGE_ROUTE,
+    STAGE_RUN,
+    STAGE_SOURCE_LOAD,
+    STAGE_TELEMETRY,
+    STAGE_TRIAGE,
+    StageObserver,
+    StageReporter,
+    call_detail,
+)
 from inference_arbiter.schemas import (
     ERROR_SIMULATED_ERROR,
     ERROR_SIMULATED_TIMEOUT,
@@ -273,7 +286,11 @@ class Harness:
         source_transport: httpx.BaseTransport | None = None,
         sandbox_runner: sandbox.CommandRunner | None = None,
         tool_session_opener: mcpdocs.SessionOpener | None = None,
+        observer: StageObserver | None = None,
     ) -> None:
+        # Told about each stage of every run as it happens (see observer.py). It cannot
+        # change a run: a failure in it is caught and reported in RunResult.observer_error.
+        self._observer = observer
         # Only tests set this: it replaces the documents server process in mcp mode.
         self._tool_session_opener = tool_session_opener
         self._config = config
@@ -319,13 +336,26 @@ class Harness:
             reasoning_tokens=result.reasoning_tokens,
         )
 
-    def _triage(self, request: AskRequest) -> TriageOutcome:
+    def _triage(self, request: AskRequest, stages: StageReporter) -> TriageOutcome:
         if request.tier is not None:
             return TriageOutcome(status="skipped")
+        triage_tier = self._config.triage_tier
+        stages.started(STAGE_TRIAGE, tier=triage_tier)
         if request.simulate == "triage-timeout":
-            return TriageOutcome(status="timeout", call=_simulated_failure(ERROR_SIMULATED_TIMEOUT))
-        triage_client = self._clients[self._config.tiers[self._config.triage_tier].provider]
-        return run_triage(self._config, triage_client, request.messages)
+            triage = TriageOutcome(status="timeout", call=_simulated_failure(ERROR_SIMULATED_TIMEOUT))
+        else:
+            triage_client = self._clients[self._config.tiers[triage_tier].provider]
+            triage = run_triage(self._config, triage_client, request.messages)
+        stages.finished(
+            STAGE_TRIAGE,
+            tier=triage_tier,
+            triage_status=triage.status,
+            label=triage.decision.label if triage.decision else None,
+            confidence=triage.decision.confidence if triage.decision else None,
+            reason=triage.decision.reason if triage.decision else None,
+            call=call_detail(triage_tier, triage.call) if triage.call is not None else None,
+        )
+        return triage
 
     def _call_answer_tier(
         self,
@@ -343,7 +373,11 @@ class Harness:
         return self._clients[tier.provider].chat(answer_call), answer_call.effort
 
     def _answer_route(
-        self, request: AskRequest, selected_tier: str, answer_messages: list[dict[str, str]]
+        self,
+        request: AskRequest,
+        selected_tier: str,
+        answer_messages: list[dict[str, str]],
+        stages: StageReporter,
     ) -> _RunOutcome:
         call_records: list[CallRecord] = []
         call_messages: list[str | None] = []
@@ -351,11 +385,18 @@ class Harness:
         fallback_used = False
         fallback_skipped_reason: str | None = None
 
+        stages.started(STAGE_ANSWER, tier=selected_tier, fallback=False, messages=answer_messages)
         final_result, final_effort = self._call_answer_tier(
             selected_tier,
             answer_messages,
             request.effort,
             inject_failure=request.simulate == "answer-error",
+        )
+        stages.finished(
+            STAGE_ANSWER,
+            tier=selected_tier,
+            fallback=False,
+            call=call_detail(selected_tier, final_result, final_effort),
         )
         call_records.append(self._make_call_record(0, ROLE_ANSWER, selected_tier, final_effort, final_result))
         call_messages.append(final_result.error_message)
@@ -369,8 +410,15 @@ class Harness:
                 # The single fallback hop. Its result is final, success or failure.
                 fallback_used = True
                 final_tier = fallback_tier
+                stages.started(STAGE_ANSWER, tier=fallback_tier, fallback=True, messages=answer_messages)
                 final_result, final_effort = self._call_answer_tier(
                     fallback_tier, answer_messages, request.effort, inject_failure=False
+                )
+                stages.finished(
+                    STAGE_ANSWER,
+                    tier=fallback_tier,
+                    fallback=True,
+                    call=call_detail(fallback_tier, final_result, final_effort),
                 )
                 call_records.append(
                     self._make_call_record(0, ROLE_ANSWER, fallback_tier, final_effort, final_result)
@@ -396,6 +444,7 @@ class Harness:
         selected_tier: str,
         answer_messages: list[dict[str, str]],
         verifier_tier_name: str,
+        stages: StageReporter,
     ) -> _RunOutcome:
         config = self._config
 
@@ -421,6 +470,7 @@ class Harness:
             call_tier=call_tier,
             simulated_answer_failure=lambda: _simulated_failure(ERROR_SIMULATED_ERROR),
             resolve_fallback=lambda failed_tier: resolve_fallback_tier(config, failed_tier),
+            stages=stages,
         )
 
         call_records: list[CallRecord] = []
@@ -512,7 +562,7 @@ class Harness:
 
         return call_tier
 
-    def _computation_check(self, request: AskRequest) -> ComputationCheckOutcome:
+    def _computation_check(self, request: AskRequest, stages: StageReporter) -> ComputationCheckOutcome:
         """Run the computation check when this auto request without sources asks for one.
 
         A forced tier is an explicit choice and never runs the check.
@@ -525,45 +575,86 @@ class Harness:
             return ComputationCheckOutcome(status="skipped")
         if config.execute is None:
             raise ExecuteNotConfiguredError("the computation check needs an `execute:` block in the config")
-        check_client = self._clients[config.tiers[config.auto.computation_check_tier].provider]
-        return computation_check.run_computation_check(config, check_client, request.messages)
+        check_tier = config.auto.computation_check_tier
+        check_client = self._clients[config.tiers[check_tier].provider]
+        stages.started(STAGE_COMPUTATION_CHECK, tier=check_tier)
+        check = computation_check.run_computation_check(config, check_client, request.messages)
+        stages.finished(
+            STAGE_COMPUTATION_CHECK,
+            tier=check_tier,
+            check_status=check.status,
+            computable=check.decision.computable if check.decision else None,
+            confidence=check.decision.confidence if check.decision else None,
+            reason=check.decision.reason if check.decision else None,
+            threshold=config.auto.computation_check_threshold,
+            verdict=computation_check.verdict_of(check, config.auto.computation_check_threshold),
+            call=call_detail(check_tier, check.call) if check.call is not None else None,
+        )
+        return check
 
     def _resolve_auto(
-        self, request: AskRequest
+        self, request: AskRequest, stages: StageReporter
     ) -> tuple[auto.AutoDecision, openbook.PreloadedSources | None, ComputationCheckOutcome]:
         """Pick the mode for an auto request. Sources are loaded here, once, and reused."""
         config = self._config
         if not request.sources:
-            check = self._computation_check(request)
+            check = self._computation_check(request, stages)
             verdict = computation_check.verdict_of(check, config.auto.computation_check_threshold)
             decision = auto.decide_mode(False, 0, None, config.auto.stuffed_fill_ratio, False, verdict)
+            stages.finished(
+                STAGE_AUTO_DECISION, mode=decision.mode, reason=decision.reason, computation_verdict=verdict
+            )
             return decision, None, check
         not_run = ComputationCheckOutcome(status="skipped")
         if config.openbook is None:
             raise OpenbookNotConfiguredError("sources need an `openbook:` block in the config")
+        stages.started(STAGE_SOURCE_LOAD, sources=list(request.sources), already_loaded=False)
         preloaded = openbook.preload_sources(config.openbook, request.sources, self._source_transport)
+        stages.finished(
+            STAGE_SOURCE_LOAD,
+            loaded=preloaded.error is None,
+            error=preloaded.error,
+            documents=[
+                {"source": document.source, "chars": len(document.text)} for document in preloaded.documents
+            ],
+        )
         if preloaded.error is not None:
             # The pipeline reports the load failure; no model is called.
+            stages.finished(STAGE_AUTO_DECISION, mode="openbook", reason=auto.REASON_LOAD_FAILED)
             return auto.AutoDecision("openbook", auto.REASON_LOAD_FAILED), preloaded, not_run
         answering_tier = request.tier or config.auto_closed_book_tier()
+        stuffed_tokens = openbook.estimate_stuffed_tokens(last_user_text(request.messages), preloaded.documents)
         decision = auto.decide_mode(
             True,
-            openbook.estimate_stuffed_tokens(last_user_text(request.messages), preloaded.documents),
+            stuffed_tokens,
             config.tiers[answering_tier].context_window_tokens,
             config.auto.stuffed_fill_ratio,
             request.require_citations,
         )
+        stages.finished(
+            STAGE_AUTO_DECISION,
+            mode=decision.mode,
+            reason=decision.reason,
+            stuffed_tokens_estimated=stuffed_tokens,
+            context_window_tokens=config.tiers[answering_tier].context_window_tokens,
+            stuffed_fill_ratio=config.auto.stuffed_fill_ratio,
+            require_citations=request.require_citations,
+        )
         return decision, preloaded, not_run
 
     def _fall_back_to_closed_book(
-        self, request: AskRequest, failed: _RunOutcome, answer_messages: list[dict[str, str]]
+        self,
+        request: AskRequest,
+        failed: _RunOutcome,
+        answer_messages: list[dict[str, str]],
+        stages: StageReporter,
     ) -> _RunOutcome:
         """Auto sent the question to execute mode and nothing could be executed: answer with
         the closed-book call auto would have made, and say the answer was not verified.
 
         The failed run's calls and sandbox audit rows are kept in front of the closed-book call.
         """
-        outcome = self._answer_route(request, self._config.auto_closed_book_tier(), answer_messages)
+        outcome = self._answer_route(request, self._config.auto_closed_book_tier(), answer_messages, stages)
         note = NOT_VERIFIED_NOTE.format(why=failed.error_type or "no answer")
         if outcome.answer is not None:
             outcome.answer = f"{note}\n\n{outcome.answer}"
@@ -582,7 +673,8 @@ class Harness:
         request: AskRequest,
         selected_tier: str,
         verifier_tier_name: str,
-        preloaded: openbook.PreloadedSources | None = None,
+        preloaded: openbook.PreloadedSources | None,
+        stages: StageReporter,
     ) -> _RunOutcome:
         config = self._config
         openbook_outcome = openbook.run_openbook(
@@ -598,11 +690,12 @@ class Harness:
             resolve_fallback=lambda failed_tier: resolve_fallback_tier(config, failed_tier),
             transport=self._source_transport,
             preloaded=preloaded,
+            stages=stages,
         )
         return self._outcome_from_openbook(openbook_outcome)
 
     def _answer_mcp(
-        self, request: AskRequest, selected_tier: str, verifier_tier_name: str
+        self, request: AskRequest, selected_tier: str, verifier_tier_name: str, stages: StageReporter
     ) -> _RunOutcome:
         config = self._config
         mcp_outcome = mcpdocs.run_mcp(
@@ -617,6 +710,7 @@ class Harness:
             simulated_answer_failure=lambda: _simulated_failure(ERROR_SIMULATED_ERROR),
             resolve_fallback=lambda failed_tier: resolve_fallback_tier(config, failed_tier),
             open_session=self._tool_session_opener or mcpdocs.open_stdio_session,
+            stages=stages,
         )
         outcome = self._outcome_from_openbook(mcp_outcome.pipeline)
         outcome.tool_calls = mcp_outcome.tool_calls
@@ -633,7 +727,8 @@ class Harness:
         self,
         request: AskRequest,
         selected_tier: str,
-        preloaded: openbook.PreloadedSources | None = None,
+        preloaded: openbook.PreloadedSources | None,
+        stages: StageReporter,
     ) -> _RunOutcome:
         stuffed_outcome = openbook.run_stuffed(
             openbook_config=self._config.openbook,
@@ -646,11 +741,16 @@ class Harness:
             transport=self._source_transport,
             context_window_tokens=self._config.tiers[selected_tier].context_window_tokens,
             preloaded=preloaded,
+            stages=stages,
         )
         return self._outcome_from_openbook(stuffed_outcome)
 
     def _answer_codetest(
-        self, request: AskRequest, selected_tier: str, answer_messages: list[dict[str, str]]
+        self,
+        request: AskRequest,
+        selected_tier: str,
+        answer_messages: list[dict[str, str]],
+        stages: StageReporter,
     ) -> _RunOutcome:
         code_test_config = self._config.code_test
         limits = sandbox_limits(self._config.execute, code_test_config.max_program_bytes)
@@ -681,6 +781,7 @@ class Harness:
             run_in_sandbox=run_in_sandbox,
             simulated_answer_failure=simulated_failure,
             parallel=code_test_config.parallel,
+            stages=stages,
         )
 
         call_records: list[CallRecord] = []
@@ -747,7 +848,11 @@ class Harness:
         )
 
     def _answer_execute(
-        self, request: AskRequest, selected_tier: str, answer_messages: list[dict[str, str]]
+        self,
+        request: AskRequest,
+        selected_tier: str,
+        answer_messages: list[dict[str, str]],
+        stages: StageReporter,
     ) -> _RunOutcome:
         execute_config = self._config.execute
         limits = sandbox_limits(execute_config)
@@ -771,6 +876,7 @@ class Harness:
                 call_tier=self._plain_tier_caller(think_override=execute_config.think),
                 run_in_sandbox=run_in_sandbox,
                 simulated_answer_failure=simulated_failure,
+                stages=stages,
             )
         else:
             tiers = self._config.tiers
@@ -793,6 +899,7 @@ class Harness:
                 run_in_sandbox=run_in_sandbox,
                 simulated_answer_failure=simulated_failure,
                 parallel=execute_config.cross_check_parallel,
+                stages=stages,
             )
 
         call_records: list[CallRecord] = []
@@ -898,10 +1005,37 @@ class Harness:
         return request.verifier_tier
 
     def answer(self, request: AskRequest) -> RunResult:
+        stages = StageReporter(self._observer)
+        try:
+            result = self._answer(request, stages)
+        except Exception as request_error:
+            # The run raised instead of returning a result (a request with an unknown tier, a
+            # mode the config has no block for). The caller gets the exception as before.
+            stages.finished(
+                STAGE_RUN,
+                status="raised",
+                error_type=type(request_error).__name__,
+                error_message=str(request_error),
+            )
+            raise
+        if stages.failure is not None:
+            result = result.model_copy(update={"observer_error": stages.failure})
+        return result
+
+    def _answer(self, request: AskRequest, stages: StageReporter) -> RunResult:
         run_started_at = time.monotonic()
         trace_id = uuid.uuid4().hex
         ts_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         config = self._config
+        stages.started(
+            STAGE_RUN,
+            trace_id=trace_id,
+            mode=request.mode,
+            tier=request.tier,
+            sources=list(request.sources),
+            simulate=request.simulate,
+            question=last_user_text(request.messages),
+        )
 
         if request.tier is not None and request.tier not in config.answer_tier_names():
             raise UnknownTierError(
@@ -914,7 +1048,7 @@ class Harness:
         check = ComputationCheckOutcome(status="skipped")
         auto_picked_execute = False
         if request.mode == "auto":
-            auto_decision, preloaded, check = self._resolve_auto(request)
+            auto_decision, preloaded, check = self._resolve_auto(request, stages)
             auto_reason = auto_decision.reason
             mode_update: dict[str, Any] = {"mode": auto_decision.mode, "computation_check": None}
             if auto_decision.mode == "execute":
@@ -976,7 +1110,7 @@ class Harness:
             # The tier is config-selected: openbook, mcp, execute, codetest and auto make no triage call.
             triage = TriageOutcome(status="skipped")
         else:
-            triage = self._triage(request)
+            triage = self._triage(request, stages)
         if triage.call is not None:
             call_records.append(
                 self._make_call_record(0, ROLE_TRIAGE, config.triage_tier, None, triage.call, triage.status)
@@ -994,29 +1128,45 @@ class Harness:
         else:
             selected_tier, route_reason = choose_route(config, request.tier, triage)
         answer_messages = text_only_messages(request.messages)
+        stages.finished(
+            STAGE_ROUTE,
+            mode=request.mode,
+            selected_tier=selected_tier,
+            route_reason=route_reason,
+            confidence_threshold=config.confidence_threshold,
+            auto_reason=auto_reason,
+        )
 
         if request.mode == "mcp":
-            outcome = self._answer_mcp(request, selected_tier, grounding_verifier_name)
+            outcome = self._answer_mcp(request, selected_tier, grounding_verifier_name, stages)
         elif grounding_verifier_name is not None:
-            outcome = self._answer_openbook(request, selected_tier, grounding_verifier_name, preloaded)
+            outcome = self._answer_openbook(request, selected_tier, grounding_verifier_name, preloaded, stages)
         elif request.mode == "stuffed":
-            outcome = self._answer_stuffed(request, selected_tier, preloaded)
+            outcome = self._answer_stuffed(request, selected_tier, preloaded, stages)
         elif verifier_tier_name is not None:
-            outcome = self._answer_chain(request, selected_tier, answer_messages, verifier_tier_name)
+            outcome = self._answer_chain(request, selected_tier, answer_messages, verifier_tier_name, stages)
         elif request.mode == "execute":
-            outcome = self._answer_execute(request, selected_tier, answer_messages)
+            outcome = self._answer_execute(request, selected_tier, answer_messages, stages)
         elif request.mode == "codetest":
-            outcome = self._answer_codetest(request, selected_tier, answer_messages)
+            outcome = self._answer_codetest(request, selected_tier, answer_messages, stages)
         else:
-            outcome = self._answer_route(request, selected_tier, answer_messages)
+            outcome = self._answer_route(request, selected_tier, answer_messages, stages)
 
         # Execute mode ends in an error only when it has nothing to return: no program ran
         # and there is no claim (execution_status failed), or the one draft call failed.
         if auto_picked_execute and outcome.status != STATUS_OK:
             auto_reason = auto.execute_fallback_reason(outcome.error_type) + check_note
             request = request.model_copy(update={"mode": "route", "cross_check": None})
-            outcome = self._fall_back_to_closed_book(request, outcome, answer_messages)
             selected_tier, route_reason = config.auto_closed_book_tier(), "auto"
+            stages.finished(
+                STAGE_ROUTE,
+                mode=request.mode,
+                selected_tier=selected_tier,
+                route_reason=route_reason,
+                confidence_threshold=config.confidence_threshold,
+                auto_reason=auto_reason,
+            )
+            outcome = self._fall_back_to_closed_book(request, outcome, answer_messages, stages)
 
         call_records.extend(outcome.call_records)
         call_messages.extend(outcome.call_messages)
@@ -1079,6 +1229,7 @@ class Harness:
                 json.dumps(outcome.tool_server_environment) if request.mode == "mcp" else None
             ),
         )
+        stages.started(STAGE_TELEMETRY, trace_id=trace_id)
         if request.mode == "mcp":
             tool_call_records = [
                 ToolCallRecord(
@@ -1101,6 +1252,13 @@ class Harness:
             self._telemetry.record(run_record, call_records, outcome.sandbox_records)
         else:
             self._telemetry.record(run_record, call_records)
+        stages.finished(
+            STAGE_TELEMETRY,
+            trace_id=trace_id,
+            calls=len(call_records),
+            sandbox_runs=len(outcome.sandbox_records),
+            tool_calls=len(outcome.tool_calls),
+        )
 
         call_summaries = [
             CallSummary(
@@ -1123,7 +1281,7 @@ class Harness:
             for record, error_message in zip(call_records, call_messages)
         ]
 
-        return RunResult(
+        result = RunResult(
             trace_id=trace_id,
             status=outcome.status,
             answer=outcome.answer,
@@ -1232,6 +1390,18 @@ class Harness:
             total_cost_usd=total_cost_usd,
             calls=call_summaries,
         )
+        stages.finished(
+            STAGE_RUN,
+            trace_id=trace_id,
+            status=result.status,
+            mode=result.mode,
+            final_tier=result.final_tier,
+            error_type=result.error_type,
+            total_latency_ms=total_latency_ms,
+            total_cost_usd=total_cost_usd,
+            answer=result.answer,
+        )
+        return result
 
 
 def build_harness(
@@ -1239,6 +1409,7 @@ def build_harness(
     db_path: str | Path = DEFAULT_DB_PATH,
     env_path: str | Path = ".env",
     triage_tier: str | None = None,
+    observer: StageObserver | None = None,
 ) -> Harness:
     load_env_file(env_path)
     config = load_config(config_path)
@@ -1248,7 +1419,7 @@ def build_harness(
                 f"unknown triage tier '{triage_tier}'; choose one of {config.triage_tier_names()}"
             )
         config.triage_tier = triage_tier
-    return Harness(config, build_clients(config), Telemetry(db_path))
+    return Harness(config, build_clients(config), Telemetry(db_path), observer=observer)
 
 
 def answer(

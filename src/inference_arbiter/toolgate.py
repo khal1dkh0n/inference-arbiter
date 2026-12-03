@@ -33,6 +33,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 
 from inference_arbiter.docs_server import TOOL_LIST_DOCUMENTS, TOOL_READ_DOCUMENT, name_is_allowed
+from inference_arbiter.observer import NO_STAGES, STAGE_TOOL_CALL, StageReporter
 
 ORIGIN_CODE = "code"
 ORIGIN_PLAN = "plan"
@@ -304,6 +305,9 @@ class ToolGate:
     known_documents: frozenset[str] | None = None
     calls_executed: int = 0
     total_result_bytes: int = 0
+    # Told about every call the gate sees: sent calls as started then finished, refused
+    # calls as finished only.
+    stages: StageReporter = NO_STAGES
 
     def check_tools(self) -> tuple[str, str] | None:
         """(error_type, message) unless the server offers exactly the allow-list."""
@@ -348,6 +352,20 @@ class ToolGate:
             duration_ms=round(duration_ms, 1),
         )
         self.calls.append(call)
+        self.stages.finished(
+            STAGE_TOOL_CALL,
+            seq=call.seq,
+            origin=call.origin,
+            tool=call.tool,
+            arguments=call.arguments,
+            status=call.status,
+            error_type=call.error_type,
+            error_message=call.error_message,
+            result_bytes=call.result_bytes,
+            result_sha256=call.result_sha256,
+            result_text=reply.text if reply is not None else None,
+            duration_ms=call.duration_ms,
+        )
         return call
 
     def refuse(self, origin: str, tool: Any, arguments: Any, reason: str) -> GateResult:
@@ -360,6 +378,7 @@ class ToolGate:
             return self.refuse(origin, tool, arguments, reason)
 
         self.calls_executed += 1
+        self.stages.started(STAGE_TOOL_CALL, origin=origin, tool=tool, arguments=encode_arguments(arguments))
         started_at = time.monotonic()
         try:
             reply = self.session.call_tool(tool, arguments, self.limits.call_timeout_s)

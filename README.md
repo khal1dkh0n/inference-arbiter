@@ -1005,6 +1005,68 @@ tier, verdict and confidence are part of this text and its call is a `calls` row
 the check needed no new column); an older database is migrated in place the first time the
 harness opens it (columns are added with defaults, old rows stay readable).
 
+## Stage observer
+
+A caller that wants to follow a run while it happens passes `observer` to `Harness` (or to
+`build_harness`): a function that takes one `StageEvent`. The harness then reports each
+stage of every run as it reaches it. The command line does not set one, and without one
+nothing is reported and a run behaves as before. The types and the stage names are in
+`src/inference_arbiter/observer.py`.
+
+An event has a `stage`, a `phase` and a `detail` dict of plain values (text, numbers,
+booleans, lists and dicts of those). A stage that takes time reports `started` and then
+`finished`. A stage that is a decision made in code reports `finished` only.
+
+| Stage | Reported by | Phases | What `detail` carries |
+|---|---|---|---|
+| `run` | every run | both | the trace id, the mode asked for and the mode that ran, the status, the answer |
+| `computation_check` | auto mode without sources | both | the check tier, its verdict, confidence and reason, the call |
+| `source_load` | auto with sources, openbook, stuffed, mcp | both | the sources, whether they loaded, each document's size |
+| `auto_decision` | auto mode | finished | the mode picked and why |
+| `triage` | route, chain and stuffed mode without a forced tier | both | the label, confidence and reason, the call |
+| `route` | every run | finished | the selected tier and the route reason |
+| `answer` | route and stuffed mode | both | the messages sent, the call; `fallback` marks the fallback hop |
+| `draft` | chain, openbook, mcp, execute, codetest | both | the messages sent, the call, `attempt`; `program_label` in a cross-check |
+| `schema_gate` | after a `draft`, `repair`, `escalate`, `plan`, `interface` or `tests` call that returned | finished | which stage it follows, `valid`, the rejection |
+| `verify` | chain mode | both | the verdict, the critique, the rejected claims |
+| `repair` | chain, execute, codetest | both | the messages sent, the call |
+| `retrieval` | openbook, mcp | both | the method and the passages selected, with their scores |
+| `quote_check` | openbook, mcp | finished | each claim and whether its quote was found |
+| `grounding` | openbook, mcp | both, or finished only when no verifier was called | the verifier's answerability judgment, the call |
+| `grounding_decision` | openbook, mcp | finished | the grounding status and the action taken |
+| `escalate` | openbook, mcp | both | the messages sent, the call |
+| `tool_server` | mcp | both | the folder, whether the server opened and was stopped |
+| `tool_call` | mcp | both; finished only for a call the gate refused | origin, tool, arguments, status, the result text |
+| `plan` | mcp | both | the messages sent, the call |
+| `plan_decision` | mcp | finished | the plan status, the action, how many calls were allowed |
+| `sandbox` | execute, codetest | both | the program, then the run: exit code, output, network policy, removal |
+| `execute_decision` | execute without a cross-check | finished | the execution status and where the answer came from |
+| `cross_check` | execute with a cross-check | finished | both outputs, whether they matched and by which rule |
+| `interface`, `tests` | codetest | both | the messages sent, the call |
+| `test_decision` | codetest | finished | the execution status and which solution is returned |
+| `telemetry` | every run that returns a result | both | the trace id and the row counts |
+
+Three things hold for every observer:
+
+- It cannot change a run. If it raises, the harness keeps the first failure, stops calling
+  it for the rest of that run, finishes the run as usual and returns the failure in
+  `RunResult.observer_error` as `"<error class>: <message>"`. The next run calls it again.
+  The failure is not written to the telemetry database.
+- It is never entered twice at once. A cross-check with `cross_check_parallel` and codetest
+  mode with `parallel` run two stages on two threads; their events arrive one at a time,
+  interleaved in whatever order the threads reach them.
+- A request the harness refuses with an exception (an unknown tier, a mode the config has
+  no block for) reports `run` `started` and then `run` `finished` with status `raised`.
+  The exception still reaches the caller.
+
+Unlike the `tool_calls` table, a `tool_call` event carries the result text, and a `draft`
+or `answer` event carries the full messages, sources included. An observer that stores or
+forwards events is responsible for what it keeps.
+
+In a cross-check the two program tracks are reported from wrappers around the calls they
+are given, not from inside `run_program_track`, so a track still has no input that could
+carry anything of the other program.
+
 ## Configuration
 
 `config/models.yaml` defines providers, tiers, thresholds and prices; the field reference
@@ -1038,6 +1100,7 @@ output. The sha256 of the config file is stored with every run.
 | `src/inference_arbiter/mcp_session.py` | The stdio session to the documents server; the only module that imports `mcp` |
 | `src/inference_arbiter/mcpdocs.py` | Mcp mode control flow: listing, the tool plan and its truth table, reading, hand-over to the open-book pipeline |
 | `src/inference_arbiter/telemetry.py` | SQLite writer and schema migration |
+| `src/inference_arbiter/observer.py` | Stage observer: the event type, the stage names and the reporter the harness and pipelines call |
 | `src/inference_arbiter/cli.py` | `ask` command |
 | `eval/` | Golden questions for Phase 2, the hard set, the code set with its reference tests (`eval/code_questions.yaml`, `eval/code_reference/`), the open-book set (`eval/openbook/`) and recorded scorecards (`eval/results/`) |
 | `scripts/run_eval.py` | Eval runner and scorecard for both suites; grades the code set with reference tests in the sandbox |
