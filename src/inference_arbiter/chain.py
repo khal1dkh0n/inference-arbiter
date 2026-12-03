@@ -30,6 +30,15 @@ from pydantic import ValidationError
 from inference_arbiter import verifier
 from inference_arbiter.clients import AnyClient
 from inference_arbiter.config import ChainConfig, HarnessConfig
+from inference_arbiter.observer import (
+    NO_STAGES,
+    STAGE_DRAFT,
+    STAGE_REPAIR,
+    STAGE_SCHEMA_GATE,
+    STAGE_VERIFY,
+    StageReporter,
+    call_detail,
+)
 from inference_arbiter.schemas import (
     ERROR_SIMULATED_ERROR,
     STATUS_ERROR,
@@ -201,6 +210,29 @@ def _gated_call(
     return ChainStep(role=role, tier=tier_name, effort=effort, result=call_result), draft
 
 
+def report_gated_step(
+    stages: StageReporter, stage: str, step: ChainStep, valid: bool, attempt: int = 1, **extra: Any
+) -> None:
+    """Report a model call that goes through a schema gate: the call, then the gate's verdict.
+
+    A call that failed never reached the gate, so only the call is reported. `extra` is
+    added to both events.
+    """
+    stages.finished(
+        stage, tier=step.tier, attempt=attempt, call=call_detail(step.tier, step.result, step.effort), **extra
+    )
+    if step.result.ok:
+        stages.finished(
+            STAGE_SCHEMA_GATE,
+            after=stage,
+            tier=step.tier,
+            attempt=attempt,
+            valid=valid,
+            rejection=step.result.error_message if step.invalid else None,
+            **extra,
+        )
+
+
 def run_chain(
     config: HarnessConfig,
     chain_config: ChainConfig,
@@ -213,12 +245,14 @@ def run_chain(
     call_tier: TierCaller,
     simulated_answer_failure: Callable[[], CallResult],
     resolve_fallback: FallbackResolver,
+    stages: StageReporter = NO_STAGES,
 ) -> ChainOutcome:
     outcome = ChainOutcome(draft_tier=draft_tier, final_tier=draft_tier, verifier_tier=verifier_tier_name)
     draft_schema = draft_json_schema()
     draft_messages = build_draft_messages(conversation)
 
     # Step 1: draft.
+    stages.started(STAGE_DRAFT, tier=draft_tier, attempt=1, messages=draft_messages)
     if request.simulate == "answer-error":
         first_step, draft = _gated_call(
             ROLE_DRAFT, draft_tier, simulated_answer_failure(), config.tiers[draft_tier].effort
@@ -236,6 +270,7 @@ def run_chain(
         first_step, draft = _gated_call(ROLE_DRAFT, draft_tier, first_result, first_effort)
     outcome.steps.append(first_step)
     outcome.final_effort = first_step.effort
+    report_gated_step(stages, STAGE_DRAFT, first_step, draft is not None)
 
     # Step 2: schema gate. One second attempt, then the draft stage is over.
     if draft is None:
@@ -250,11 +285,19 @@ def run_chain(
                 return outcome
             outcome.fallback_used = True
 
+        stages.started(
+            STAGE_DRAFT,
+            tier=second_tier,
+            attempt=2,
+            reason="schema_escalation" if outcome.schema_escalated else "fallback",
+            messages=draft_messages,
+        )
         second_result, second_effort = call_tier(second_tier, draft_messages, draft_schema, request.effort)
         second_step, draft = _gated_call(ROLE_DRAFT, second_tier, second_result, second_effort)
         outcome.steps.append(second_step)
         outcome.final_tier = second_tier
         outcome.final_effort = second_effort
+        report_gated_step(stages, STAGE_DRAFT, second_step, draft is not None, attempt=2)
 
         if draft is None:
             if second_step.invalid:
@@ -279,13 +322,17 @@ def run_chain(
         if alt_verifier is None or config.tiers[alt_verifier].model == drafting_model:
             outcome.verification_status = "unavailable"
             outcome.verification_critique = SAME_MODEL_NOTE
+            stages.finished(
+                STAGE_VERIFY, tier=verifier_tier_name, verification_status="unavailable", note=SAME_MODEL_NOTE
+            )
             if chain_config.on_verifier_error != "repair" or chain_config.max_repairs < 1:
                 return outcome
-            return _repair(outcome, chain_config, call_tier, question, conversation, draft, None, [])
+            return _repair(outcome, chain_config, call_tier, question, conversation, draft, None, [], stages)
         verifier_tier_name = alt_verifier
         outcome.verifier_tier = alt_verifier
 
     verifier_tier = config.tiers[verifier_tier_name]
+    stages.started(STAGE_VERIFY, tier=verifier_tier_name, draft=draft.model_dump())
     if request.simulate == "verifier-error":
         verifier_outcome = verifier.VerifierOutcome(
             status="error", verdict=None, call=_simulated_verifier_failure()
@@ -316,11 +363,22 @@ def run_chain(
         needs_repair = verdict.verdict != "supported"
         critique = verdict.critique
         failed_claims = verdict.failed_claims
+    stages.finished(
+        STAGE_VERIFY,
+        tier=verifier_tier_name,
+        verification_status=outcome.verification_status,
+        critique=critique,
+        failed_claims=failed_claims,
+        needs_repair=needs_repair and chain_config.max_repairs >= 1,
+        call=call_detail(verifier_tier_name, verifier_outcome.call, verifier_tier.effort),
+    )
 
     if not needs_repair or chain_config.max_repairs < 1:
         return outcome
 
-    return _repair(outcome, chain_config, call_tier, question, conversation, draft, critique, failed_claims)
+    return _repair(
+        outcome, chain_config, call_tier, question, conversation, draft, critique, failed_claims, stages
+    )
 
 
 def _repair(
@@ -332,6 +390,7 @@ def _repair(
     draft: DraftAnswer,
     critique: str | None,
     failed_claims: list[str],
+    stages: StageReporter = NO_STAGES,
 ) -> ChainOutcome:
     """Step 4: one call to the repair tier. No on_error hop, no second attempt, no re-verification.
 
@@ -342,17 +401,23 @@ def _repair(
     if chain_config.repair_style == "escalate":
         # Clean escalation: the stronger model sees only the original question, so it is
         # not anchored on the rejected draft and the call costs the same as a direct one.
+        stages.started(STAGE_REPAIR, tier=repair_tier, style="escalate", messages=conversation)
         result, effort = call_tier(repair_tier, conversation, None, None)
         answer_text = result.text.strip() if result.ok else ""
         outcome.steps.append(ChainStep(role=ROLE_REPAIR, tier=repair_tier, effort=effort, result=result))
+        stages.finished(
+            STAGE_REPAIR, tier=repair_tier, repaired=bool(answer_text), call=call_detail(repair_tier, result, effort)
+        )
         if not answer_text:
             outcome.repair_error_type = result.error_type or "empty"
             return outcome
     else:
         repair_messages = build_repair_messages(question, draft, critique, failed_claims)
+        stages.started(STAGE_REPAIR, tier=repair_tier, style="repair", messages=repair_messages)
         result, effort = call_tier(repair_tier, repair_messages, draft_json_schema(), None)
         repair_step, repaired_draft = _gated_call(ROLE_REPAIR, repair_tier, result, effort)
         outcome.steps.append(repair_step)
+        report_gated_step(stages, STAGE_REPAIR, repair_step, repaired_draft is not None)
         if repaired_draft is None:
             outcome.repair_error_type = repair_step.result.error_type
             return outcome

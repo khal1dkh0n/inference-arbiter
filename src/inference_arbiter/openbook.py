@@ -43,6 +43,7 @@ import httpx
 from pydantic import ValidationError
 
 from inference_arbiter import grounding, retrieval
+from inference_arbiter.chain import report_gated_step
 from inference_arbiter.chain import (
     ERROR_DRAFT_SCHEMA_INVALID,
     ERROR_SCHEMA_INVALID,
@@ -53,6 +54,19 @@ from inference_arbiter.chain import (
 )
 from inference_arbiter.clients import ERROR_REFUSED, AnyClient, EmbedCall, EmbedResult, describe_finish
 from inference_arbiter.config import HarnessConfig, OpenbookConfig
+from inference_arbiter.observer import (
+    NO_STAGES,
+    STAGE_ANSWER,
+    STAGE_DRAFT,
+    STAGE_ESCALATE,
+    STAGE_GROUNDING,
+    STAGE_GROUNDING_DECISION,
+    STAGE_QUOTE_CHECK,
+    STAGE_RETRIEVAL,
+    STAGE_SOURCE_LOAD,
+    StageReporter,
+    call_detail,
+)
 from inference_arbiter.schemas import (
     ERROR_SIMULATED_ERROR,
     STATUS_ERROR,
@@ -221,6 +235,28 @@ def _load(
     )
 
 
+def _load_reported(
+    stages: StageReporter,
+    openbook_config: OpenbookConfig,
+    sources: list[str],
+    transport: httpx.BaseTransport | None,
+    preloaded: PreloadedSources | None,
+) -> list[SourceDocument]:
+    """`_load`, reported as the source_load stage. Raises SourceLoadError as `_load` does."""
+    stages.started(STAGE_SOURCE_LOAD, sources=list(sources), already_loaded=preloaded is not None)
+    try:
+        documents = _load(openbook_config, sources, transport, preloaded)
+    except SourceLoadError as load_error:
+        stages.finished(STAGE_SOURCE_LOAD, loaded=False, error=str(load_error))
+        raise
+    stages.finished(
+        STAGE_SOURCE_LOAD,
+        loaded=True,
+        documents=[{"source": document.source, "chars": len(document.text)} for document in documents],
+    )
+    return documents
+
+
 def _gated_call(
     role: str, tier_name: str, call_result: CallResult, effort: str | None
 ) -> tuple[ChainStep, OpenbookDraft | None]:
@@ -358,6 +394,7 @@ def run_openbook(
     resolve_fallback: FallbackResolver,
     transport: httpx.BaseTransport | None = None,
     preloaded: PreloadedSources | None = None,
+    stages: StageReporter = NO_STAGES,
 ) -> OpenbookOutcome:
     outcome = OpenbookOutcome(
         draft_tier=draft_tier, final_tier=draft_tier, sources_count=len(request.sources)
@@ -365,7 +402,7 @@ def run_openbook(
 
     # Step 1: load. Fail closed before any model call.
     try:
-        documents = _load(openbook_config, request.sources, transport, preloaded)
+        documents = _load_reported(stages, openbook_config, request.sources, transport, preloaded)
     except SourceLoadError as load_error:
         outcome.error_type = ERROR_SOURCE_LOAD_FAILED
         outcome.error_message = str(load_error)
@@ -395,6 +432,13 @@ def run_openbook(
             )
             return clients[embedding_tier.provider].embed(embed_call)
 
+    stages.started(
+        STAGE_RETRIEVAL,
+        passages_total=len(all_passages),
+        top_k=openbook_config.top_k,
+        ranking=openbook_config.retrieval_ranking,
+        embedding_tier=embedding_tier_name,
+    )
     retrieved = retrieval.select_passages(
         question,
         all_passages,
@@ -417,11 +461,31 @@ def run_openbook(
     outcome.passages_retrieved = len(retrieved.passages)
     # The models read the selected passages in document order, whatever their rank.
     passages = sorted(retrieved.passages, key=lambda passage: (passage.source_index, passage.position))
+    stages.finished(
+        STAGE_RETRIEVAL,
+        method=retrieved.method,
+        note=retrieved.note,
+        passages=[
+            {
+                "passage_id": passage.passage_id,
+                "source": passage.source,
+                "text": passage.text,
+                "score": retrieved.scores.get(passage.passage_id),
+            }
+            for passage in passages
+        ],
+        embed_call=(
+            call_detail(embedding_tier_name, retrieved.embed_call)
+            if retrieved.embed_call is not None and embedding_tier_name is not None
+            else None
+        ),
+    )
 
     draft_schema = draft_json_schema()
     draft_messages = build_draft_messages(question, passages)
 
     # Step 3: draft, then the schema gate with one second attempt.
+    stages.started(STAGE_DRAFT, tier=draft_tier, attempt=1, messages=draft_messages)
     if request.simulate == "answer-error":
         first_step, draft = _gated_call(
             ROLE_DRAFT, draft_tier, simulated_answer_failure(), config.tiers[draft_tier].effort
@@ -431,6 +495,7 @@ def run_openbook(
         first_step, draft = _gated_call(ROLE_DRAFT, draft_tier, first_result, first_effort)
     outcome.steps.append(first_step)
     outcome.final_effort = first_step.effort
+    report_gated_step(stages, STAGE_DRAFT, first_step, draft is not None)
 
     if draft is None:
         if first_step.invalid:
@@ -447,11 +512,19 @@ def run_openbook(
                 return outcome
             outcome.fallback_used = True
 
+        stages.started(
+            STAGE_DRAFT,
+            tier=second_tier,
+            attempt=2,
+            reason="schema_escalation" if outcome.schema_escalated else "fallback",
+            messages=draft_messages,
+        )
         second_result, second_effort = call_tier(second_tier, draft_messages, draft_schema, request.effort)
         second_step, draft = _gated_call(ROLE_DRAFT, second_tier, second_result, second_effort)
         outcome.steps.append(second_step)
         outcome.final_tier = second_tier
         outcome.final_effort = second_effort
+        report_gated_step(stages, STAGE_DRAFT, second_step, draft is not None, attempt=2)
 
         if draft is None:
             if second_step.invalid:
@@ -475,20 +548,39 @@ def run_openbook(
             check.quote_ok = False
             check.quote_reason = grounding.QUOTE_SIMULATED_MISMATCH
     quote_passed = [check for check in checks if check.quote_ok]
+    stages.finished(
+        STAGE_QUOTE_CHECK,
+        answerable=draft.answerable,
+        claims_total=len(checks),
+        claims_passed=len(quote_passed),
+        claims=[
+            {
+                "text": check.claim.text,
+                "passage_id": check.claim.passage_id,
+                "quote": check.claim.quote,
+                "quote_ok": check.quote_ok,
+                "quote_reason": check.quote_reason,
+            }
+            for check in checks
+        ],
+    )
 
     # Step 5: grounding verifier.
     judgment: grounding.GroundingJudgment | None = None
     if draft.answerable and not quote_passed:
         decision = grounding.DECISION_NO_QUOTE_PASSED
         outcome.grounding_notes = grounding.describe_checks(checks, None) + [NO_QUOTE_PASSED_NOTE]
+        stages.finished(STAGE_GROUNDING, called=False, note=NO_QUOTE_PASSED_NOTE)
     else:
         drafting_model = config.tiers[outcome.final_tier].model
         resolved_verifier = _resolve_verifier(config, openbook_config, verifier_tier_name, drafting_model)
         if resolved_verifier is None:
             outcome.grounding_notes = grounding.describe_checks(checks, None) + [SAME_MODEL_NOTE]
+            stages.finished(STAGE_GROUNDING, called=False, note=SAME_MODEL_NOTE)
         else:
             outcome.grounding_verifier_tier = resolved_verifier
             verifier_tier = config.tiers[resolved_verifier]
+            stages.started(STAGE_GROUNDING, tier=resolved_verifier, claims=len(quote_passed))
             if request.simulate == "grounding-error":
                 verifier_outcome = grounding.GroundingOutcome(
                     status="error", judgment=None, call=_simulated_verifier_failure()
@@ -512,6 +604,14 @@ def run_openbook(
             )
             judgment = verifier_outcome.judgment
             outcome.grounding_notes = grounding.describe_checks(checks, judgment)
+            stages.finished(
+                STAGE_GROUNDING,
+                called=True,
+                tier=resolved_verifier,
+                verifier_status=verifier_outcome.status,
+                answerability=judgment.answerability if judgment is not None else None,
+                call=call_detail(resolved_verifier, verifier_outcome.call, verifier_tier.effort),
+            )
 
         if judgment is None:
             # No verdict: the verifier failed, or no independent verifier exists.
@@ -530,6 +630,12 @@ def run_openbook(
 
     # Step 6: decide.
     outcome.grounding_status = decision.status
+    stages.finished(
+        STAGE_GROUNDING_DECISION,
+        grounding_status=decision.status,
+        action=decision.action,
+        notes=list(outcome.grounding_notes),
+    )
     if judgment is None:
         passing_checks = quote_passed
     else:
@@ -561,6 +667,12 @@ def run_openbook(
         estimate_tokens(passage.text) for passage in escalation_passages
     )
     escalation_messages = build_draft_messages(question, escalation_passages)
+    stages.started(
+        STAGE_ESCALATE,
+        tier=escalation_tier,
+        passages=len(escalation_passages),
+        messages=escalation_messages,
+    )
     escalation_result, escalation_effort = call_tier(
         escalation_tier, escalation_messages, draft_schema, None
     )
@@ -568,6 +680,7 @@ def run_openbook(
         ROLE_ESCALATE, escalation_tier, escalation_result, escalation_effort
     )
     outcome.steps.append(escalation_step)
+    report_gated_step(stages, STAGE_ESCALATE, escalation_step, escalated_draft is not None)
     if escalated_draft is None:
         # The first draft stands, with its status saying how far it can be trusted.
         outcome.escalation_error_type = escalation_step.result.error_type
@@ -599,6 +712,7 @@ def run_stuffed(
     transport: httpx.BaseTransport | None = None,
     context_window_tokens: int | None = None,
     preloaded: PreloadedSources | None = None,
+    stages: StageReporter = NO_STAGES,
 ) -> OpenbookOutcome:
     """The baseline: ONE call with the full text of every source ahead of the question.
 
@@ -613,7 +727,7 @@ def run_stuffed(
         retrieval_method=RETRIEVAL_NONE,
     )
     try:
-        documents = _load(openbook_config, request.sources, transport, preloaded)
+        documents = _load_reported(stages, openbook_config, request.sources, transport, preloaded)
     except SourceLoadError as load_error:
         outcome.error_type = ERROR_SOURCE_LOAD_FAILED
         outcome.error_message = str(load_error)
@@ -630,11 +744,13 @@ def run_stuffed(
             )
             return outcome
 
+    stages.started(STAGE_ANSWER, tier=tier_name, messages=stuffed_messages)
     if request.simulate == "answer-error":
         result, effort = simulated_answer_failure(), default_effort
     else:
         result, effort = call_tier(tier_name, stuffed_messages, None, request.effort)
     outcome.steps.append(ChainStep(role=ROLE_ANSWER, tier=tier_name, effort=effort, result=result))
+    stages.finished(STAGE_ANSWER, tier=tier_name, call=call_detail(tier_name, result, effort))
     outcome.final_effort = effort
     if not result.ok:
         outcome.error_type = result.error_type

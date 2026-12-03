@@ -49,7 +49,17 @@ from typing import Any, Callable, Literal
 from pydantic import ValidationError
 
 from inference_arbiter import sandbox
-from inference_arbiter.chain import ChainStep, TierCaller
+from inference_arbiter.chain import ChainStep, TierCaller, report_gated_step
+from inference_arbiter.observer import (
+    NO_STAGES,
+    STAGE_CROSS_CHECK,
+    STAGE_DRAFT,
+    STAGE_EXECUTE_DECISION,
+    STAGE_REPAIR,
+    STAGE_SANDBOX,
+    StageReporter,
+    sandbox_detail,
+)
 from inference_arbiter.schemas import (
     STATUS_ERROR,
     STATUS_OK,
@@ -447,11 +457,14 @@ def run_execute(
     call_tier: TierCaller,
     run_in_sandbox: Callable[[str], sandbox.SandboxResult],
     simulated_answer_failure: Callable[[], CallResult] | None = None,
+    stages: StageReporter = NO_STAGES,
 ) -> ExecuteOutcome:
     outcome = ExecuteOutcome(tier=tier_name)
 
     def draft_call(role: str, messages: list[dict[str, str]]) -> ExecuteDraft | None:
         """One model call through the schema gate. Records the step; None when it failed."""
+        stage = STAGE_DRAFT if role == ROLE_DRAFT else STAGE_REPAIR
+        stages.started(stage, tier=tier_name, messages=messages)
         if role == ROLE_DRAFT and simulated_answer_failure is not None:
             call_result, effort = simulated_answer_failure(), effort_override
         else:
@@ -459,15 +472,18 @@ def run_execute(
         outcome.final_effort = effort
         if not call_result.ok:
             outcome.steps.append(ChainStep(role, tier_name, effort, call_result))
+            report_gated_step(stages, stage, outcome.steps[-1], False)
             outcome.error_type, outcome.error_message = call_result.error_type, call_result.error_message
             return None
         draft, rejection = parse_draft(call_result)
         outcome.steps.append(ChainStep(role, tier_name, effort, call_result, invalid=draft is None))
+        report_gated_step(stages, stage, outcome.steps[-1], draft is not None)
         if draft is None:
             outcome.error_type, outcome.error_message = ERROR_DRAFT_SCHEMA_INVALID, rejection
         return draft
 
     def run_attempt(label: Literal["first", "repair"], draft: ExecuteDraft) -> SandboxAttempt:
+        stages.started(STAGE_SANDBOX, attempt=label, program=draft.program)
         result = run_in_sandbox(draft.program)
         attempt_class, failure_reason = classify_attempt(result, draft.claimed_answer)
         attempt = SandboxAttempt(
@@ -480,6 +496,15 @@ def run_execute(
             executed_answer=executed_answer(result.stdout) if result.ok else None,
         )
         outcome.attempts.append(attempt)
+        stages.finished(
+            STAGE_SANDBOX,
+            attempt=label,
+            outcome=attempt_class,
+            failure_reason=failure_reason,
+            claimed_answer=draft.claimed_answer,
+            executed_answer=attempt.executed_answer,
+            run=sandbox_detail(result),
+        )
         return attempt
 
     first_draft = draft_call(ROLE_DRAFT, build_draft_messages(conversation))
@@ -509,6 +534,13 @@ def run_execute(
         )
     # A failed repair call is recorded as repair_error_type, not as the run's error.
     outcome.error_type = outcome.error_message = None
+    stages.finished(
+        STAGE_EXECUTE_DECISION,
+        execution_status=decision.status,
+        answer_from=decision.answer_from,
+        first_outcome=first_attempt.outcome,
+        repair_state=repair_state,
+    )
 
     used_repair = decision.answer_from in ("executed_repair", "claim_repair")
     final_draft = repair_draft if used_repair else first_draft
@@ -916,6 +948,63 @@ def _labelled_explanation(label: str, stdout: str, max_chars: int) -> str | None
     return f"Explanation printed by program {label.upper()}:\n{explanation}"
 
 
+def _observed_track_inputs(
+    stages: StageReporter,
+    label: str,
+    tier_name: str,
+    call_tier: TierCaller,
+    run_in_sandbox: Callable[[str], sandbox.SandboxResult],
+    simulated_draft_failure: Callable[[], CallResult] | None,
+) -> tuple[TierCaller, Callable[[str], sandbox.SandboxResult], Callable[[], CallResult] | None]:
+    """One track's callables, wrapped so that its stages are reported.
+
+    The reporting is done here, around the track, so `run_program_track` keeps exactly its
+    own inputs and is never handed anything shared between the two programs. A track makes
+    at most two model calls and two sandbox runs: the first of each is the draft, the
+    second the repair.
+    """
+    counts = {"calls": 0, "runs": 0}
+
+    def report_call(
+        messages: list[dict[str, str]] | None, make_call: Callable[[], tuple[CallResult, str | None]]
+    ) -> tuple[CallResult, str | None]:
+        counts["calls"] += 1
+        stage = STAGE_DRAFT if counts["calls"] == 1 else STAGE_REPAIR
+        stages.started(stage, tier=tier_name, program_label=label, messages=messages)
+        call_result, effort = make_call()
+        valid = call_result.ok and parse_draft(call_result)[0] is not None
+        step = ChainStep(stage, tier_name, effort, call_result, invalid=call_result.ok and not valid)
+        report_gated_step(stages, stage, step, valid, program_label=label)
+        return call_result, effort
+
+    def observed_call(
+        tier: str, messages: list[dict[str, str]], json_schema: dict[str, Any] | None, effort_override: str | None
+    ) -> tuple[CallResult, str | None]:
+        return report_call(messages, lambda: call_tier(tier, messages, json_schema, effort_override))
+
+    def observed_sandbox(program: str) -> sandbox.SandboxResult:
+        counts["runs"] += 1
+        attempt_label = "first" if counts["runs"] == 1 else "repair"
+        stages.started(STAGE_SANDBOX, attempt=attempt_label, program_label=label, program=program)
+        result = run_in_sandbox(program)
+        stages.finished(
+            STAGE_SANDBOX,
+            attempt=attempt_label,
+            program_label=label,
+            executed_answer=executed_answer(result.stdout) if result.ok else None,
+            run=sandbox_detail(result),
+        )
+        return result
+
+    observed_simulated: Callable[[], CallResult] | None = None
+    if simulated_draft_failure is not None:
+
+        def observed_simulated() -> CallResult:
+            return report_call(None, lambda: (simulated_draft_failure(), None))[0]
+
+    return observed_call, observed_sandbox, observed_simulated
+
+
 def run_cross_check(
     question: str,
     conversation: list[dict[str, str]],
@@ -931,6 +1020,7 @@ def run_cross_check(
     run_in_sandbox: Callable[[str], sandbox.SandboxResult],
     simulated_answer_failure: Callable[[], CallResult] | None = None,
     parallel: bool = False,
+    stages: StageReporter = NO_STAGES,
 ) -> ExecuteOutcome:
     """Two programs from the question alone, each in its own sandbox, compared in code.
 
@@ -940,16 +1030,24 @@ def run_cross_check(
     time: they share no state, so the order cannot matter.
     """
 
+    call_a, sandbox_a, simulated_a = call_tier_a, run_in_sandbox, simulated_answer_failure
+    call_b, sandbox_b = call_tier_b, run_in_sandbox
+    if stages.active:
+        call_a, sandbox_a, simulated_a = _observed_track_inputs(
+            stages, PROGRAM_A, tier_a, call_tier_a, run_in_sandbox, simulated_answer_failure
+        )
+        call_b, sandbox_b, _ = _observed_track_inputs(stages, PROGRAM_B, tier_b, call_tier_b, run_in_sandbox, None)
+
     def track_a() -> ProgramTrack:
         return run_program_track(
             PROGRAM_A, question, conversation, tier_a, track_system_prompt(False), max_repairs,
-            effort_override, call_tier_a, run_in_sandbox, simulated_answer_failure,
+            effort_override, call_a, sandbox_a, simulated_a,
         )
 
     def track_b() -> ProgramTrack:
         return run_program_track(
             PROGRAM_B, question, conversation, tier_b, track_system_prompt(independent_method),
-            max_repairs, effort_override, call_tier_b, run_in_sandbox,
+            max_repairs, effort_override, call_b, sandbox_b,
         )
 
     if parallel:
@@ -961,6 +1059,17 @@ def run_cross_check(
 
     comparison = values_match(a.answer, b.answer) if a.answer is not None and b.answer is not None else None
     decision = decide_cross_check(a.state, b.state, comparison.match if comparison else None)
+    stages.finished(
+        STAGE_CROSS_CHECK,
+        execution_status=decision.status,
+        answer_from=decision.answer_from,
+        state_a=a.state,
+        state_b=b.state,
+        answer_a=a.answer,
+        answer_b=b.answer,
+        match=comparison.match if comparison else None,
+        rule=comparison.rule if comparison else None,
+    )
 
     outcome = ExecuteOutcome(tier=tier_a, cross_check=True, cross_check_tier=tier_b)
     outcome.steps = a.steps + b.steps

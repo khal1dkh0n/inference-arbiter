@@ -584,3 +584,7 @@ class RunResult(BaseModel):
     total_latency_ms: float
     total_cost_usd: float
     calls: list[CallSummary]
+    # Set when a stage observer was given to the harness and it raised: the first failure,
+    # as "<error class>: <message>". The observer was not called again in that run, and
+    # the run itself was not affected.
+    observer_error: str | None = None
